@@ -19,9 +19,11 @@
   - logs/sandbox/{YYYYMMDD}/           沙箱日志（可选，按天数，不按会话）
 
 保留规则：
-  - 会话开始前一小时以上就存在的文件（用户素材，即"最初丢进来的文件"）
-  - 目录名不是「YYYY-MM-DD-HH-mm-ss」的 cwd（可能是用户的项目/技能目录）
-  - 仍被其他未删除对话引用的 cwd
+  - 用户自己的项目目录（clone 进来、带 README/package.json 等标志）→ 整目录跳过
+  - cwd 之外的一切（用户拖进来的素材原件、present_files 搬出去的成品）→ 绝不触碰
+  - 会话期间生成、且不在产物索引中的中间文件 → 视为过程文件清理
+  - 目录名不是「YYYY-MM-DD-HH-mm-ss」的 cwd（可能是用户的项目/技能目录）→ 跳过
+  - 仍被其他未删除对话引用的 cwd → 跳过
 
 产物默认也删（用户约定：产物还留在工作区＝不需要），但报告中用 ★ 标注供核对。
 默认 dry-run，只出报告，不删任何东西。
@@ -48,6 +50,8 @@ JUNK_PATTERNS = (
     '__pycache__', '.pytest_cache', '.ds_store', 'thumbs.db',
     '.workbuddy', '.codebuddy', '.git-ai-tmp',
 )
+# 精确匹配的垃圾名（走后缀匹配会误伤正常文件，如 xxxnul）
+JUNK_EXACT = frozenset({'nul', 'desktop.ini'})
 DEFAULT_SUBDIRS = ('.workbuddy', '.workbuddy-ai')
 ENV_VARS = ('WB_DATA_DIR', 'WORKBUDDY_DATA_DIR', 'WORKBUDDY_HOME')
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -254,20 +258,50 @@ def read_artifact_names(root: str, sid: str) -> set[str]:
     return names
 
 
-def classify(name: str, mtime: float, created_ms: int, whitelist: set[str]) -> str:
-    """keep=会话前素材  artifact=本会话产物(也删,报告标注)  delete=过程垃圾  unsure=待定
+def is_project_dir(path: str) -> bool:
+    """判断一个目录是否是「用户自己的项目」——整目录跳过，不清理。
 
-    产物不保留：用户约定「产物还留在工作区 = 已经存好别处 / 不需要了」。
+    识别依据：常见项目标志文件/目录。
+    """
+    try:
+        entries = set(os.listdir(path))
+    except OSError:
+        return False
+    marks = {'readme.md', 'readme.txt', 'readme', 'package.json', 'pyproject.toml',
+             'setup.py', 'requirements.txt', 'cargo.toml', 'go.mod', 'pom.xml',
+             'build.gradle', '.git', 'makefile', 'cmakelists.txt', 'index.html'}
+    return bool(entries & marks)
+
+
+def classify(name: str, mtime: float, created_ms: int, whitelist: set[str]) -> str:
+    """keep=用户项目/素材  artifact=本会话产物(也删,报告标注)  delete=过程垃圾  unsure=待定
+
+    判定依据是「文件的来源与归属」，不是时间早晚：
+
+    - 用户从 workbuddy 目录之外拖进来的素材原件，**不会**被复制进会话工作区，
+      因此素材天然安全（脚本只删 cwd 内部的东西）。
+    - cwd 内部的东西按定义都是会话期间产生的：要么是 workbuddy 内部目录、
+      要么是 AI 生成的中间文件、要么是本会话产物。
+    - 所以这里不再用「早于会话 1 小时 = 素材」这种反直觉的时间阈值
+      （它会把外部 clone 进来的项目误判成素材而永远清不掉）。
     """
     low = name.lower()
+    if low in JUNK_EXACT:
+        # Windows 保留名 / 系统垃圾，精确匹配（nul 不能走后缀匹配，否则 xxxnul 会误伤）
+        return 'delete'
     if any(low == j or low.endswith(j) for j in JUNK_PATTERNS):
         return 'delete'
-    created_s = (created_ms / 1000.0) if created_ms > 1e11 else float(created_ms or 0)
-    if created_s and mtime < created_s - 3600:
-        return 'keep'
     if name in whitelist:
         return 'artifact'
-    return 'unsure'
+    if name.startswith('.'):
+        # .workbuddy 等 workbuddy 内部目录/文件
+        return 'delete'
+    created_s = (created_ms / 1000.0) if created_ms > 1e11 else float(created_ms or 0)
+    if created_s and mtime < created_s:
+        # 会话开始前就存在（外部 clone 的项目、用户预先放好的资料）→ 保留，不当垃圾清
+        return 'keep'
+    # 会话期间生成的、且不在产物索引里 → 过程文件
+    return 'delete'
 
 
 def analyse_session(root: str, sess: dict, alive_cwds: set[str], aggressive: bool,
@@ -314,6 +348,19 @@ def analyse_session(root: str, sess: dict, alive_cwds: set[str], aggressive: boo
             continue
         verdicts.append((fp, entry, classify(entry, mt, sess['created_at'] or 0, whitelist)))
 
+    # 用户自己的项目目录（clone 下来的、带 README/package.json 等标志）→ 整目录跳过
+    project_dirs = []
+    for fp, e, v in verdicts:
+        if os.path.isdir(fp) and not os.path.islink(fp) and is_project_dir(fp):
+            project_dirs.append((fp, e))
+    if project_dirs:
+        for fp, e in project_dirs:
+            plan['skipped'].append({
+                'cwd': fp,
+                'why': '看起来是你的项目目录（有 README / package.json 等标志），整目录不动'})
+        verdicts = [(fp, e, v) for fp, e, v in verdicts
+                    if not any(os.path.normcase(fp) == os.path.normcase(p) for p, _ in project_dirs)]
+
     kept = [(fp, e) for fp, e, v in verdicts if v == 'keep']
     unsure = [(fp, e) for fp, e, v in verdicts if v == 'unsure']
     deletable = [(fp, e) for fp, e, v in verdicts if v in ('delete', 'artifact')]
@@ -327,7 +374,7 @@ def analyse_session(root: str, sess: dict, alive_cwds: set[str], aggressive: boo
             plan['targets'].append(make_target(fp, 'cwd-junk'))
         for fp, _e in kept:
             plan['keeps'].append({'path': fp, 'size': dir_size(fp),
-                                  'why': '会话前已存在(你的素材)'})
+                                  'why': '会话开始前就存在(你的资料/项目)'})
         for fp, _e in unsure:
             if aggressive:
                 plan['targets'].append(make_target(fp, 'cwd-unsure(aggressive)'))
@@ -336,7 +383,6 @@ def analyse_session(root: str, sess: dict, alive_cwds: set[str], aggressive: boo
     for fp, _e in arts:
         plan['artifacts'].append({'path': fp, 'size': dir_size(fp)})
     return plan
-
 
 def analyse_sandbox_logs(root: str, days: int) -> list[dict]:
     base = os.path.join(root, 'logs', 'sandbox')
@@ -584,7 +630,7 @@ def main() -> int:
                   '（链接自 %s）' % s['linked'] if s['linked'] else ''))
             print('  已删除对话 %d 个 / 未删除 %d 个'
                   % (s['deleted_sessions'], s['alive_sessions']))
-            print('  可回收 %s   保留(你的素材) %s   待定 %s'
+            print('  可回收 %s   保留(你的项目/素材) %s   待定 %s'
                   % (human(s['reclaimable']), human(s['kept']), human(s['unsure'])))
             if s['artifacts']:
                 print('  其中产物 %d 个 / %s（仍留在工作区 → 按约定一并删除）'
